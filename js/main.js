@@ -9,6 +9,7 @@
   }
 
   const PERCENT_KEY = 'percentFields';
+  const TOTALS_KEY = 'totals';
 
   function pageUrl(file) {
     // Resolve relative to this page so it works on localhost and on Server.
@@ -19,7 +20,11 @@
     try { return JSON.parse(tableau.extensions.settings.get(PERCENT_KEY) || '[]'); } catch (e) { return []; }
   }
 
-  // "Configure..." (extension menu, authoring only): pick measures exported as percentages.
+  function getTotals() {
+    try { return JSON.parse(tableau.extensions.settings.get(TOTALS_KEY) || '{}'); } catch (e) { return {}; }
+  }
+
+  // "Configure..." (extension menu, authoring only): percentage fields and grand totals.
   async function configure() {
     const dashboard = tableau.extensions.dashboardContent.dashboard;
     setStatus('Loading measures...');
@@ -28,13 +33,20 @@
     let payload;
     try {
       payload = await tableau.extensions.ui.displayDialogAsync(pageUrl('config.html'),
-        JSON.stringify({ measures, percentFields: getPercentFields() }), { width: 420, height: 520 });
+        JSON.stringify({
+          measures,
+          percentFields: getPercentFields(),
+          worksheets: dashboard.worksheets.map(w => w.name),
+          totals: getTotals()
+        }), { width: 520, height: 640 });
     } catch (err) {
       if (err.errorCode !== tableau.ErrorCodes.DialogClosedByUser) setStatus('Could not open settings: ' + err.message, true);
       return;
     }
     if (!payload) return; // cancelled
-    tableau.extensions.settings.set(PERCENT_KEY, payload);
+    const result = JSON.parse(payload);
+    tableau.extensions.settings.set(PERCENT_KEY, JSON.stringify(result.percentFields || []));
+    tableau.extensions.settings.set(TOTALS_KEY, JSON.stringify(result.totals || {}));
     await tableau.extensions.settings.saveAsync();
     setStatus('Settings saved.');
   }
@@ -60,7 +72,11 @@
     try {
       // Debug mode (index.html?debug=1, see ExportAll_debug.trex) adds a "_debug" tab with raw API metadata.
       const debug = new URLSearchParams(window.location.search).has('debug');
-      const result = await ExportAll.exportSheets(dashboard, selected, msg => setStatus(msg), { debug, percentFields: getPercentFields() });
+      const result = await ExportAll.exportSheets(dashboard, selected, msg => setStatus(msg), {
+        debug,
+        percentFields: getPercentFields(),
+        totals: getTotals()
+      });
       if (result.errors.length) {
         setStatus('Exported ' + result.exported + ' sheet(s). Failed: ' +
           result.errors.map(e => e.sheet + ' (' + e.message + ')').join('; '), true);

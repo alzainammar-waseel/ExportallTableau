@@ -36,3 +36,9 @@ body {
 .sheet-list li label:hover { background: #f3f6fa; }
 .actions { display: flex; justify-content: flex-end; gap: 8px; padding-top: 10px; }
 .hint { margin: 0 0 8px; color: #555; font-size: 12px; }
+.dialog { overflow-y: auto; }
+.dialog .sheet-list { flex: none; max-height: 180px; }
+h1.section { margin-top: 14px; }
+.totals { border-collapse: collapse; width: 100%; font-size: 12px; }
+.totals th, .totals td { border-bottom: 1px solid #eee; padding: 3px 6px; text-align: center; }
+.totals th:first-child, .totals td:first-child { text-align: left; }

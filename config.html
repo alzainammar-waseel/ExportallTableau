@@ -9,9 +9,19 @@
 </head>
 <body class="dialog">
   <h1>Percentage fields</h1>
-  <p class="hint">Tick the measures Tableau shows as percentages. They are exported with the
-    <code>0.00%</code> format. Count measures export as General, everything else as <code>#,##0</code>.</p>
+  <p class="hint">Tick the measures whose number format in Tableau is a percentage. They are exported as
+    <code>0.00%</code>. Leave quick table calculations such as "% of Total" unticked; Tableau exports those as General.</p>
   <ul id="measureList" class="sheet-list"></ul>
+
+  <h1 class="section">Grand totals</h1>
+  <p class="hint">Tableau's API does not return totals, so tick the ones each worksheet shows. Sums and counts are
+    added up; distinct counts are summed too and can be higher than Tableau's total. Averages and
+    calculated ratios are left blank.</p>
+  <table id="totalsTable" class="totals">
+    <thead><tr><th>Worksheet</th><th>Total row<br><span class="hint">(bottom)</span></th><th>Total column<br><span class="hint">(right)</span></th></tr></thead>
+    <tbody></tbody>
+  </table>
+
   <div class="actions">
     <button id="cancelBtn" class="btn">Cancel</button>
     <button id="okBtn" class="btn primary">Save</button>

@@ -4,17 +4,30 @@ Exports the **summary data** (with active filters) of the worksheets you choose 
 
 - Click **Export to Excel**, then tick the worksheets you want in the popup (none are ticked by default).
 - Tabs are named after the worksheets (limited to Excel's 31 characters; `[]:*?/\` become `_`; duplicate names get ` (2)`).
-- Each tab mirrors Tableau's **Crosstab to Excel** export: `Measure Names`/`Measure Values` are pivoted into one column per measure, dimensions (including dates) are written as displayed text, measures are numbers formatted `#,##0` (counts: General; author-selected percentage fields: `0.00%`), chart measures get a blank header, and cells use Tableau's styling (Arial 9).
+- Each tab mirrors Tableau's **Crosstab to Excel** export:
+  - Layout follows the view: discrete fields on Rows become row labels, discrete fields on Columns become column headers (including discrete measures such as `INDEX()`), and Measure Values are spread over Measure Names. Charts export all labels as rows.
+  - Rows and columns are sorted ascending (natural order, so `395` comes before `1807`; nulls first); Measure Names keep the view's order.
+  - Labels (including dates) are written as displayed text; nulls are empty cells unless they have an alias (e.g. `Uncategorized`). Repeated outer row labels are merged.
+  - Values are numbers: `#,##0`, or General for whole-number fields and percent-of-total quick table calculations, or `0.00%` for author-selected percentage fields.
+  - Styling: Arial 9, as in Tableau's export.
 - The file is named `<Dashboard>_<YYYY-MM-DD_HHmm>.xlsx`.
 - Large views are read in pages of 10,000 rows, and the extension zone shows progress.
 - Requires Tableau 2022.x or newer (Extensions API 1.10+).
 
 Libraries are bundled in `lib/` (Tableau Extensions API 1.17.0, xlsx-js-style 1.2.0, a SheetJS fork that writes cell styles), so no internet access is needed.
 
-## Percentage fields (author setting)
-The Extensions API does not expose Tableau's number formats, so the dashboard author marks the percentage measures once:
-open the extension zone's menu ▸ **Configure…**, tick the measures (e.g. *Profit Ratio*) and click **Save**.
-The choice is saved with the dashboard (extension settings) and applies to all viewers.
+## Author settings (Configure…)
+Open the extension zone's menu ▸ **Configure…** while editing the dashboard. Settings are saved with the dashboard and apply to everyone who exports from it.
+
+- **Percentage fields:** Tableau's API does not expose number formats. Tick measures whose format is a percentage (e.g. *Profit Ratio*); leave quick table calculations such as *% of Total* unticked.
+- **Grand totals:** the API does not return totals. Per worksheet, tick *Total row* (bottom) and/or *Total column* (right) to match the view. The extension computes them: sums and counts are added up, `% of Total` adds up to 1, and min/max combine. Distinct counts are also summed, which can be **higher than Tableau's total** when a value appears in several groups. Averages and calculated ratios are left blank.
+
+## Known differences from Tableau's export
+- Views with a custom sort (manual or by a measure) are exported in ascending order instead.
+- Grand totals of distinct counts can differ (see above).
+- Text alignment set in the worksheet's formatting is not available through the API.
+
+See [ISSUES.md](ISSUES.md) for the full list of open issues, accepted limitations and fixes.
 
 ## Debug mode
 Load `ExportAll_debug.trex` instead of `ExportAll.trex`. Exports then include a `_debug` tab with the raw
@@ -37,6 +50,6 @@ metadata the API returns (field names, data types, sample values, the view's she
 - `ExportAll.trex`: the manifest.
 - `index.html`, `js/main.js`: the Export button and status text.
 - `dialog.html`, `js/dialog.js`: the worksheet checklist.
-- `config.html`, `js/config.js`: the percentage-fields settings dialog.
+- `config.html`, `js/config.js`: the author settings dialog (percentage fields, grand totals).
 - `ExportAll_debug.trex`: the same extension in debug mode.
 - `js/exporter.js`: reads the data, converts value types and builds the workbook.
