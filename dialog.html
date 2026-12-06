@@ -1,0 +1,21 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Select worksheets to export</title>
+  <link rel="stylesheet" href="css/style.css">
+  <script src="lib/tableau.extensions.1.latest.min.js"></script>
+  <script src="js/dialog.js"></script>
+</head>
+<body class="dialog">
+  <h1>Select worksheets to export</h1>
+  <div class="links">
+    <a href="#" id="selectAll">Select all</a> · <a href="#" id="clearAll">Clear</a>
+  </div>
+  <ul id="sheetList" class="sheet-list"></ul>
+  <div class="actions">
+    <button id="cancelBtn" class="btn">Cancel</button>
+    <button id="okBtn" class="btn primary" disabled>Export</button>
+  </div>
+</body>
+</html>

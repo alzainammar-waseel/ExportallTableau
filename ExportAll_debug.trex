@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest manifest-version="0.1" xmlns="http://www.tableau.com/xml/extension_manifest">
+  <dashboard-extension id="com.exportall.excel.debug" extension-version="1.0.0">
+    <default-locale>en_US</default-locale>
+    <name resource-id="name"/>
+    <description>Export the summary data of selected dashboard worksheets (with active filters) to a single Excel workbook, one tab per worksheet.</description>
+    <author name="ExportAll" email="noreply@example.com" organization="ExportAll" website="https://example.com"/>
+    <min-api-version>1.10</min-api-version>
+    <source-location>
+      <!-- Development URL. For Tableau Server, replace with your HTTPS URL, e.g.
+           https://your-host.example.com/exportall/index.html -->
+      <url>http://localhost:8765/index.html?debug=1</url>
+    </source-location>
+    <icon>iVBORw0KGgoAAAANSUhEUgAAACQAAAAkCAYAAADhAJiYAAAAUklEQVR4nO3UsQ0AIAwDwYzASuzF7rABiCLERh/J/RWvRBt9Ki2qAV6gqgMECBCgHSjj+QFKBb04QH+D5KIGZNcQIDuQXNSA7BoCBOgGpDBApy0Coyzy+mcXSQAAAABJRU5ErkJggg==</icon>
+    <permissions>
+      <permission>full data</permission>
+    </permissions>
+    <context-menu>
+      <configure-context-menu-item />
+    </context-menu>
+  </dashboard-extension>
+  <resources>
+    <resource id="name">
+      <text locale="en_US">Export All to Excel (debug)</text>
+    </resource>
+  </resources>
+</manifest>
