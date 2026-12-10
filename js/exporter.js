@@ -48,7 +48,7 @@ var ExportAll = (function () {
     return fieldName;
   }
 
-  // ---------- cell builders ----------
+  // ---------- data value helpers ----------
 
   function isNull(dv) {
     return dv == null || dv.nativeValue == null || dv.value === '%null%';
@@ -65,7 +65,7 @@ var ExportAll = (function () {
   // The Extensions API does not expose Tableau's number formats (formattedValue is a generic
   // default, e.g. "0.26" for a percentage). Rules matching Tableau's native crosstab export:
   //  - measures the dashboard author marked as percentages (extension settings) -> 0.00%
-  //  - percent-of-total quick table calculations (Measure Names id "[pcto:...]")  -> General
+  //  - percent-of-total quick table calculations (fieldId "[pcto:...]")         -> General
   //  - values from a whole-number column (e.g. CNTD(Order ID) on a chart)       -> General
   //  - everything else, including all Measure Values                             -> #,##0
   const FMT_PERCENT = '0.00%';
@@ -79,6 +79,68 @@ var ExportAll = (function () {
   }
 
   const TABLE_CALC_ID_RE = /\[pcto:/i;
+
+  // A quick table calculation's id has a derivation before the aggregation:
+  // "[ds].[pcto:ctd:Calculation_1:qk]" (% of Total of a distinct count) vs "[ds].[ctd:Calculation_1:qk]".
+  const DERIVED_ID_RE = /\[([a-z]+):[a-z]+:[^\]]+:[a-z]+\]$/i;
+
+  function tableCalcOf(id) {
+    const m = DERIVED_ID_RE.exec(String(id || ''));
+    return m ? m[1].toLowerCase() : null;
+  }
+
+  // Column header as Tableau's crosstab export writes it (verified: SUM, AGG, CNT, CNTD, % of Total).
+  // Unverified aggregations keep the raw field name, e.g. "AVG(Sales)".
+  const AGG_PREFIX = { CNT: 'Count of ', COUNT: 'Count of ', CNTD: 'Distinct count of ', COUNTD: 'Distinct count of ' };
+
+  function headerCaption(fieldName, id) {
+    let base = fieldName;
+    const m = AGG_RE.exec(fieldName);
+    if (m) {
+      const agg = m[1].toUpperCase();
+      if (agg === 'SUM' || agg === 'AGG') base = m[2];
+      else if (AGG_PREFIX[agg]) base = AGG_PREFIX[agg] + m[2];
+    }
+    const calc = tableCalcOf(id);
+    if (!calc) return base;
+    return calc === 'pcto' ? '% of Total ' + base : base + ' (table calc)';
+  }
+
+  // fieldId of each summary column, taken from the visual specification (the summary reader's
+  // Column.fieldId is empty on Desktop 2025.1). A quick table calculation comes back with its base
+  // measure's fieldName (e.g. CNTD(Count of Claims) twice): the base field comes first, the table
+  // calculation after it; a float/int difference overrides that order. Fallback: the field name.
+  function resolveFieldIds(names, types, spec) {
+    const byName = new Map();
+    const add = f => {
+      if (!f || !f.name || !f.fieldId) return;
+      const list = byName.get(f.name) || [];
+      if (!list.includes(f.fieldId)) list.push(f.fieldId);
+      byName.set(f.name, list);
+    };
+    if (spec) {
+      (spec.rowFields || []).forEach(add);
+      (spec.columnFields || []).forEach(add);
+      (spec.marksSpecifications || []).forEach(ms => (ms.encodings || []).forEach(e => add(e && e.field)));
+    }
+    const ids = names.slice();
+    const columnsByName = new Map();
+    names.forEach((n, i) => columnsByName.set(n, (columnsByName.get(n) || []).concat(i)));
+    for (const [name, idxs] of columnsByName) {
+      const cand = byName.get(name);
+      if (!cand || cand.length !== idxs.length) continue;
+      const base = cand.filter(id => !tableCalcOf(id));
+      const calc = cand.filter(id => tableCalcOf(id));
+      if (idxs.length === 2 && base.length === 1 && calc.length === 1 &&
+          types[idxs[0]] === 'float' && types[idxs[1]] !== 'float') {
+        ids[idxs[0]] = calc[0];
+        ids[idxs[1]] = base[0];
+        continue;
+      }
+      base.concat(calc).forEach((id, k) => { ids[idxs[k]] = id; });
+    }
+    return ids;
+  }
 
   function formatFor(caption, dataType, percentSet, id) {
     if (percentSet && percentSet.has(caption)) return FMT_PERCENT;
@@ -137,7 +199,8 @@ var ExportAll = (function () {
     return numberCell(num, z);
   }
 
-  // Tableau writes no cell at all for a blank (chart measure) header.
+  // A blank header writes no cell at all, as Tableau does (e.g. above Measure Values when
+  // Measure Names is on Rows).
   function header(text, isMeasure) {
     if (text == null || text === '') return null;
     return { t: 's', v: text, s: isMeasure ? STYLE.measureHeader : STYLE.dimHeader };
@@ -150,6 +213,12 @@ var ExportAll = (function () {
   //    become column headers, in shelf order. Discrete measures (e.g. INDEX(), SUM(Days Of
   //    Supply)) are labels too. Measure Values are spread over Measure Names.
   //  - Charts (bar, pie...): all discrete fields become row-label columns, measures become columns.
+  //    Exception: with Measure Values on a shelf, the measures run along that shelf's side and
+  //    discrete fields keep their side; with Measure Values on Rows, the other measures become
+  //    extra rows after the Measure Names members.
+  //  - Measures other than Measure Values (Marks card, Tooltip, a measure on a shelf) get one
+  //    column each, headed with their caption, after the Measure Names members, A-Z.
+  //  - A sheet with no dimensions: one measure is a bare value; several are "caption | value" rows.
   //  - Rows and columns are sorted ascending (nulls first); Measure Names keep the view's order,
   //    which the summary data returns reversed.
   //  - Repeated outer row labels are merged; the innermost row label is not.
@@ -191,10 +260,19 @@ var ExportAll = (function () {
     const used = new Set();
     const take = list => list.map(f => idx(f.name)).filter(i => i >= 0 && !used.has(i) && (used.add(i), true));
 
+    const onShelf = (shelf, name) => shelf.some(f => f.name === name);
+    const mvOnRows = mn >= 0 && onShelf(rowShelf, MEASURE_VALUES);
+    const mvOnCols = mn >= 0 && onShelf(colShelf, MEASURE_VALUES);
     let R, C;
     if (spec && isTextTable(spec)) {
       R = take(rowShelf.filter(f => f.discrete));
       C = take(colShelf.filter(f => f.discrete));
+    } else if (mvOnRows || mvOnCols) {
+      // Charts with Measure Values on a shelf: the measures run along that shelf's side and
+      // discrete fields keep their own side (e.g. MONTH on Columns, Measure Values on Rows:
+      // months across, measures down).
+      R = take(rowShelf.filter(f => f.discrete && f.name !== MEASURE_NAMES));
+      C = take(colShelf.filter(f => f.discrete && f.name !== MEASURE_NAMES));
     } else {
       // Charts and unknown layouts: every discrete field is a row label, Measure Names spreads.
       R = take(rowShelf.concat(colShelf).filter(f => f.discrete && f.name !== MEASURE_NAMES));
@@ -206,7 +284,7 @@ var ExportAll = (function () {
       used.add(i);
       R.push(i);
     });
-    if (mn >= 0 && !used.has(mn)) { used.add(mn); C.push(mn); }
+    if (mn >= 0 && !used.has(mn)) { used.add(mn); (mvOnRows && !isTextTable(spec) ? R : C).push(mn); }
     const V = names.map((_, i) => i).filter(i => !used.has(i) && (i === mv || isMeasureField(names[i])));
     return { R, C, V, mn, mv };
   }
@@ -261,6 +339,7 @@ var ExportAll = (function () {
     const totals = opts.totals || {};
     const names = columns.map(c => c.fieldName);
     const types = columns.map(c => c.dataType);
+    const ids = resolveFieldIds(names, types, spec);
     const { R, C, V, mn, mv } = planLayout(names, spec);
 
     // Measure Names: caption, id and view order (the summary data lists them reversed).
@@ -273,10 +352,58 @@ var ExportAll = (function () {
       }
       Array.from(mnInfo.values()).reverse().forEach((m, i) => { m.rank = i; });
     }
+    const mnIds = new Set(Array.from(mnInfo.values()).map(m => String(m.id)));
+
+    // Value fields: Measure Values is spread over Measure Names. Every other measure (Marks card,
+    // Tooltip, a measure on a shelf) is a plain measure: one column, not crossed with Measure Names.
+    // A plain measure that is also a Measure Names member (same fieldId) is already exported there.
+    const hasMV = mv >= 0 && mn >= 0 && V.includes(mv);
+    // "% of Total" is named after the field it is computed along; the API does not report that
+    // field, so it is added only when the view has a single dimension (every case seen).
+    const dims = R.concat(C).filter(i => i !== mn);
+    const along = dims.length === 1 ? ' along ' + dimensionCaption(names[dims[0]]) : '';
+    let plain = V.filter(v => !(hasMV && v === mv) && !(mn >= 0 && mnIds.has(String(ids[v]))))
+      .map(v => ({ v, header: headerCaption(names[v], ids[v]) + (tableCalcOf(ids[v]) === 'pcto' ? along : ''),
+        caption: measureCaption(names[v]), id: ids[v], type: types[v] }))
+      .sort((a, b) => collator.compare(a.header, b.header) || a.v - b.v);
+    const fmtOf = m => formatFor(m.caption, m.type, percentSet, m.id);
+
+    // Measure Names as a row label: the other measures become extra Measure Names rows after the
+    // members, A-Z (as Tableau lists them), instead of columns repeated on every member's row.
+    if (hasMV && R.includes(mn) && plain.length) {
+      const extra = plain.filter(p => !mnInfo.has(p.header));
+      let rank = mnInfo.size;
+      extra.forEach(p => mnInfo.set(p.header, { id: p.id, rank: rank++, caption: p.caption, type: p.type }));
+      const seen = new Set();
+      const added = [];
+      for (const r of data) {
+        const base = dims.map(i => (isNull(r[i]) ? '\u0000' : textOf(r[i]))).join('\u0001'); // one per mark
+        for (const p of extra) {
+          const key = p.header + '\u0002' + base;
+          if (seen.has(key) || isNull(r[p.v])) continue;
+          seen.add(key);
+          const copy = r.slice();
+          copy[mn] = { value: p.id, nativeValue: p.id, formattedValue: p.header };
+          copy[mv] = r[p.v];
+          added.push(copy);
+        }
+      }
+      data = data.concat(added);
+      plain = plain.filter(p => !extra.includes(p));
+    }
+
+    // A sheet with no dimensions (KPI tile), as Tableau writes it: one measure is a bare value,
+    // several are "caption | value" rows.
+    if (!R.length && !C.length) {
+      const first = v => data.map(r => r[v]).find(dv => !isNull(dv)) || null;
+      if (plain.length === 1) return { rows: [[measureCell(first(plain[0].v), fmtOf(plain[0]))]], merges: [] };
+      return { rows: plain.map(p => [labelCell(p.header), measureCell(first(p.v), fmtOf(p))]), merges: [] };
+    }
+
     const keyOf = (i, dv) => (i === mn ? (mnInfo.get(textOf(dv)) || {}).rank : sortKey(dv));
     const strOf = (i, dv) => (i === mn ? textOf(dv) : isNull(dv) ? '\u0000null' : textOf(dv));
 
-    // Group the data into rows (R) and column slots (C).
+    // Group the data into rows (R) and column keys (C).
     const rowMap = new Map(), colMap = new Map();
     for (const r of data) {
       const rk = R.map(i => strOf(i, r[i])).join('\u0001');
@@ -288,20 +415,20 @@ var ExportAll = (function () {
     }
     // With Measure Names on Rows, Tableau lists every measure under every row group, even when
     // a measure is empty for that group: add the missing rows.
-    const mnPosRow = R.indexOf(mn);
-    if (mnPosRow >= 0) {
+    const mnPosR = R.indexOf(mn), mnPosC = C.indexOf(mn);
+    if (mnPosR >= 0) {
       const groups = new Map();
       for (const row of rowMap.values()) {
-        const prefix = row.str.filter((_, k) => k !== mnPosRow).join('\u0001');
+        const prefix = row.str.filter((_, k) => k !== mnPosR).join('\u0001');
         if (!groups.has(prefix)) groups.set(prefix, row);
       }
       for (const proto of groups.values()) {
         for (const [cap, info] of mnInfo) {
-          const str = proto.str.slice(); str[mnPosRow] = cap;
+          const str = proto.str.slice(); str[mnPosR] = cap;
           const rk = str.join('\u0001');
           if (rowMap.has(rk)) continue;
-          const dvs = proto.dvs.slice(); dvs[mnPosRow] = { value: info.id, nativeValue: info.id, formattedValue: cap };
-          const key = proto.key.slice(); key[mnPosRow] = info.rank;
+          const dvs = proto.dvs.slice(); dvs[mnPosR] = { value: info.id, nativeValue: info.id, formattedValue: cap };
+          const key = proto.key.slice(); key[mnPosR] = info.rank;
           rowMap.set(rk, { key, str, dvs, cells: new Map() });
         }
       }
@@ -310,37 +437,90 @@ var ExportAll = (function () {
     const cols = Array.from(colMap.entries()).map(([ck, c]) => Object.assign({ ck }, c))
       .sort((a, b) => compareKeys(a.key, b.key));
 
-    // Measure identity of a value cell: Measure Values take it from Measure Names.
-    const mnPosR = R.indexOf(mn), mnPosC = C.indexOf(mn);
-    function measureOf(v, row, col) {
-      if (v === mv && mn >= 0) {
-        const dv = mnPosR >= 0 ? row.dvs[mnPosR] : mnPosC >= 0 ? col.dvs[mnPosC] : null;
-        const cap = textOf(dv);
-        return { caption: cap, id: (mnInfo.get(cap) || {}).id, type: types[v] };
-      }
-      return { caption: measureCaption(names[v]), id: names[v], type: types[v] };
-    }
-    const fmtOf = m => formatFor(m.caption, m.type, percentSet, m.id);
+    // Column groups: column keys that differ only in Measure Names. Plain measures get one column
+    // per group, read from whichever of the group's columns holds the mark's value (a plain
+    // measure repeats the same value on every Measure Names row of a mark).
+    const groups = [];
+    const groupByKey = new Map();
+    cols.forEach(col => {
+      const k = col.str.filter((_, l) => l !== mnPosC).join('\u0001');
+      let g = groupByKey.get(k);
+      if (!g) { groupByKey.set(k, g = { cols: [], proto: col }); groups.push(g); }
+      g.cols.push(col);
+    });
 
-    // Value slots: one per (column key, value field).
+    const cellDv = (row, col, v) => (row.cells.get(col.ck) || [])[v];
+    const plainDv = (row, gcols, v) => {
+      for (const c of gcols) { const dv = cellDv(row, c, v); if (dv && !isNull(dv)) return dv; }
+      return null;
+    };
+    const mnRank = cap => (mnInfo.get(cap) || {}).rank;
+
+    // Value slots, in Tableau's order: per column group, Measure Values (by Measure Names) and
+    // then the plain measures A-Z.
     const slots = [];
-    cols.forEach(col => V.forEach(v => slots.push({ col, v })));
+    groups.forEach(g => {
+      if (hasMV) g.cols.forEach(col => slots.push({ kind: 'mv', col, proto: col }));
+      plain.forEach(p => slots.push({ kind: 'p', p, gcols: g.cols, proto: g.proto }));
+    });
 
-    // Grand Total column(s): only when a real dimension is on Columns.
+    // Grand Total columns: only when a real dimension is on Columns.
     const hasColDims = C.some(i => i !== mn);
-    const totalCols = [];
+    const totalSlots = [];
     if (totals.col && hasColDims) {
-      const groups = mnPosC >= 0
-        ? Array.from(new Set(cols.map(c => c.str[mnPosC]))).sort((a, b) => mnInfo.get(a).rank - mnInfo.get(b).rank)
-        : [null];
-      groups.forEach(g => V.forEach(v => totalCols.push({ group: g, v })));
+      if (hasMV) {
+        if (mnPosC >= 0) {
+          Array.from(new Set(cols.map(c => c.str[mnPosC]))).sort((a, b) => mnRank(a) - mnRank(b))
+            .forEach(m => totalSlots.push({ kind: 'mv', total: true, member: m, tcols: cols.filter(c => c.str[mnPosC] === m) }));
+        } else {
+          totalSlots.push({ kind: 'mv', total: true, member: null, tcols: cols });
+        }
+      }
+      plain.forEach(p => totalSlots.push({ kind: 'p', total: true, p }));
+    }
+    const allSlots = slots.concat(totalSlots);
+
+    // Measure shown in a slot, for its number format and grand total.
+    function measureOf(s, row) {
+      if (s.kind === 'p') return s.p;
+      const cap = mnPosR >= 0 ? textOf(row.dvs[mnPosR])
+        : s.total ? s.member : mnPosC >= 0 ? textOf(s.col.dvs[mnPosC]) : '';
+      // Members added from other measures (see above) keep their own settings caption and type.
+      const info = mnInfo.get(cap) || {};
+      return { caption: info.caption || cap, id: info.id, type: info.type || types[mv] };
+    }
+    // Values a slot reads for one row (a total column reads several).
+    function slotDvs(s, row) {
+      if (s.kind === 'mv') return s.total ? s.tcols.map(c => cellDv(row, c, mv)) : [cellDv(row, s.col, mv)];
+      return s.total ? groups.map(g => plainDv(row, g.cols, s.p.v)) : [plainDv(row, s.gcols, s.p.v)];
     }
 
-    const H = Math.max(1, C.length);
+    // Header rows: one per Columns field. Plain measure captions go on the Measure Names level;
+    // without Measure Names on Columns, on an extra caption row when several measures share a
+    // column group. With nothing on Columns, one row of captions.
+    const captionRow = C.length > 0 && mnPosC < 0 && plain.length > 1;
+    const levels = C.length + (captionRow ? 1 : 0);
+    const H = Math.max(1, levels);
+
+    function slotHeader(s, l) {
+      const capLevel = !C.length || l >= C.length;
+      if (s.total) {
+        if (capLevel) return s.kind === 'p' ? s.p.header : '';
+        if (C[l] === mn) return s.kind === 'p' ? s.p.header : s.member;
+        return l === 0 ? GRAND_TOTAL : '';
+      }
+      if (capLevel) return { text: s.kind === 'p' ? s.p.header : '', measure: true };
+      if (C[l] === mn) return { text: s.kind === 'p' ? s.p.header : textOf(s.col.dvs[l]), measure: true };
+      return { text: labelText(s.proto.dvs[l]), measure: false };
+    }
+    function slotKey(s, l) {
+      if (!C.length || l >= C.length) return s.kind === 'p' ? 'p' + s.p.v : 'mv';
+      if (C[l] === mn) return s.kind === 'p' ? 'p' + s.p.v : 'm' + s.col.str[l];
+      return s.proto.str[l];
+    }
+
     const out = [];
     const merges = [];
-
-    // Header rows: column labels per level; row-label captions in the last header row.
     for (let l = 0; l < H; l++) {
       const line = [];
       R.forEach(i => {
@@ -348,61 +528,44 @@ var ExportAll = (function () {
         line.push(header(isMeasureField(names[i]) ? measureCaption(names[i]) : dimensionCaption(names[i]), false));
       });
       slots.forEach(s => {
-        if (!C.length) { line.push(header('', true)); return; }
-        const dv = s.col.dvs[l];
-        const text = C[l] === mn ? textOf(dv) : labelText(dv);
-        line.push(text === '' && C[l] !== mn ? { t: 's', v: '', s: STYLE.measureHeader } : header(text, true));
+        const h = slotHeader(s, l);
+        // A null dimension label on Columns still gets an (empty) header cell.
+        line.push(h.text === '' && !h.measure ? { t: 's', v: '', s: STYLE.measureHeader } : header(h.text, true));
       });
-      totalCols.forEach(t => {
-        const text = C[l] === mn ? t.group : (l === 0 ? GRAND_TOTAL : '');
-        line.push(header(text, true));
-      });
+      totalSlots.forEach(s => line.push(header(slotHeader(s, l), true)));
       out.push(line);
     }
-    merges.push(...runMerges(slots.map(s => s.col.str), H - 1, 0, R.length, true));
-    if (H > 1 && totalCols.length > 1) {
-      merges.push({ s: { r: 0, c: R.length + slots.length }, e: { r: 0, c: R.length + slots.length + totalCols.length - 1 } });
+    merges.push(...runMerges(slots.map(s => Array.from({ length: H }, (_, l) => slotKey(s, l))), H - 1, 0, R.length, true));
+    if (H > 1 && totalSlots.length > 1) {
+      merges.push({ s: { r: 0, c: R.length + slots.length }, e: { r: 0, c: R.length + slots.length + totalSlots.length - 1 } });
     }
 
     // Body rows.
-    const totalColValue = (row, t) => {
-      const matching = cols.filter(c => t.group == null || c.str[mnPosC] === t.group);
-      const m = measureOf(t.v, row, matching[0] || cols[0]);
-      const vals = matching.map(c => (row.cells.get(c.ck) || [])[t.v]);
-      return numberCell(aggregate(totalKind(m.id), vals), fmtOf(m));
-    };
     for (const row of rows) {
       const line = row.dvs.map(dimCell);
-      slots.forEach(s => {
-        const r = row.cells.get(s.col.ck);
-        line.push(r ? measureCell(r[s.v], fmtOf(measureOf(s.v, row, s.col))) : { t: 'z', s: STYLE.measureCell });
+      allSlots.forEach(s => {
+        const m = measureOf(s, row);
+        const dvs = slotDvs(s, row);
+        line.push(s.total ? numberCell(aggregate(totalKind(m.id), dvs), fmtOf(m)) : measureCell(dvs[0], fmtOf(m)));
       });
-      totalCols.forEach(t => line.push(totalColValue(row, t)));
       out.push(line);
     }
     merges.push(...runMerges(rows.map(r => r.str), Math.max(0, R.length - 1), H, 0, false));
 
     // Grand Total row(s): one per measure when Measure Names is on Rows.
     if (totals.row && rows.length) {
-      const groups = mnPosR >= 0
-        ? Array.from(new Set(rows.map(r => r.str[mnPosR]))).sort((a, b) => mnInfo.get(a).rank - mnInfo.get(b).rank)
+      const rowGroups = mnPosR >= 0
+        ? Array.from(new Set(rows.map(r => r.str[mnPosR]))).sort((a, b) => mnRank(a) - mnRank(b))
         : [null];
       const first = out.length;
-      groups.forEach(g => {
+      rowGroups.forEach(g => {
         const members = rows.filter(r => g == null || r.str[mnPosR] === g);
-        const proto = members[0];
         const line = R.map((i, k) => (k === mnPosR ? labelCell(g) : null));
-        slots.forEach(s => {
-          const m = measureOf(s.v, proto, s.col);
-          const vals = members.map(r => (r.cells.get(s.col.ck) || [])[s.v]);
-          line.push(numberCell(aggregate(totalKind(m.id), vals), fmtOf(m)));
-        });
-        totalCols.forEach(t => {
-          const matching = cols.filter(c => t.group == null || c.str[mnPosC] === t.group);
-          const m = measureOf(t.v, proto, matching[0] || cols[0]);
-          const vals = [];
-          members.forEach(r => matching.forEach(c => vals.push((r.cells.get(c.ck) || [])[t.v])));
-          line.push(numberCell(aggregate(totalKind(m.id), vals), fmtOf(m)));
+        allSlots.forEach(s => {
+          const m = measureOf(s, members[0]);
+          const dvs = [];
+          members.forEach(r => dvs.push(...slotDvs(s, r)));
+          line.push(numberCell(aggregate(totalKind(m.id), dvs), fmtOf(m)));
         });
         out.push(line);
       });
@@ -480,8 +643,6 @@ var ExportAll = (function () {
     return ws;
   }
 
-  // ---------- public ----------
-
   // ---------- measure discovery (for the settings dialog) ----------
 
   // Captions of the measures used by the given worksheets (Measure Names members and measure columns).
@@ -491,12 +652,18 @@ var ExportAll = (function () {
       try {
         const reader = await ws.getSummaryDataReaderAsync(PAGE_SIZE, { ignoreSelection: true });
         try {
-          const page = await reader.getPageAsync(0);
-          const cols = reader.columns && reader.columns.length ? reader.columns : page.columns;
-          const names = cols.map(c => c.fieldName);
-          const mnIdx = names.indexOf(MEASURE_NAMES);
-          names.forEach(n => { if (n !== MEASURE_VALUES && AGG_RE.test(n)) found.add(measureCaption(n)); });
-          if (mnIdx >= 0) page.data.forEach(r => found.add(textOf(r[mnIdx])));
+          let cols = reader.columns || [];
+          const addMeasureColumns = () => cols.forEach(c => {
+            if (c.fieldName !== MEASURE_VALUES && AGG_RE.test(c.fieldName)) found.add(measureCaption(c.fieldName));
+          });
+          addMeasureColumns();
+          for (let p = 0; p < reader.pageCount; p++) {
+            const page = await reader.getPageAsync(p);
+            if (!cols.length && page.columns) { cols = page.columns; addMeasureColumns(); }
+            const mnIdx = cols.map(c => c.fieldName).indexOf(MEASURE_NAMES);
+            if (mnIdx < 0) break; // no Measure Names: later pages add nothing
+            page.data.forEach(r => found.add(textOf(r[mnIdx])));
+          }
         } finally { await reader.releaseAsync(); }
       } catch (e) { /* skip worksheets that cannot be read */ }
     }
@@ -546,6 +713,8 @@ var ExportAll = (function () {
     return out;
   }
 
+  // ---------- public ----------
+
   async function exportSheets(dashboard, selectedNames, onProgress, options) {
     onProgress = onProgress || function () {};
     const debug = !!(options && options.debug);
@@ -591,5 +760,5 @@ var ExportAll = (function () {
     return { exported, errors, fileName: fname };
   }
 
-  return { exportSheets, listMeasures, _internal: { shapeTable, planLayout, formatFor, totalKind, measureCaption, dimensionCaption, sheetName, fileName } };
+  return { exportSheets, listMeasures, _internal: { shapeTable, planLayout, formatFor, totalKind, measureCaption, headerCaption, resolveFieldIds, dimensionCaption, sheetName, fileName } };
 })();

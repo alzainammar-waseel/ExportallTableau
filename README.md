@@ -5,7 +5,9 @@ Exports the **summary data** (with active filters) of the worksheets you choose 
 - Click **Export to Excel**, then tick the worksheets you want in the popup (none are ticked by default).
 - Tabs are named after the worksheets (limited to Excel's 31 characters; `[]:*?/\` become `_`; duplicate names get ` (2)`).
 - Each tab mirrors Tableau's **Crosstab to Excel** export:
-  - Layout follows the view: discrete fields on Rows become row labels, discrete fields on Columns become column headers (including discrete measures such as `INDEX()`), and Measure Values are spread over Measure Names. Charts export all labels as rows.
+  - Layout follows the view: discrete fields on Rows become row labels, discrete fields on Columns become column headers (including discrete measures such as `INDEX()`), and Measure Values are spread over Measure Names. Charts export all labels as rows, except that with Measure Values on a shelf, the measures run along that shelf (e.g. Measure Values on Rows and months on Columns: measures down, months across).
+  - Every other measure (on the Marks card, the Tooltip, or a shelf) gets one column of its own, after the Measure Names members, A–Z. Headers use Tableau's captions: `Sales` for SUM, `Count of X`, `Distinct count of X`, `% of Total … along <dimension>` for the quick table calculation. When Measure Names runs down the rows, these measures are extra rows instead of columns.
+  - A sheet with no dimensions (a KPI tile) exports a single measure as a bare value, and several measures as `caption | value` rows.
   - Rows and columns are sorted ascending (natural order, so `395` comes before `1807`; nulls first); Measure Names keep the view's order.
   - Labels (including dates) are written as displayed text; nulls are empty cells unless they have an alias (e.g. `Uncategorized`). Repeated outer row labels are merged.
   - Values are numbers: `#,##0`, or General for whole-number fields and percent-of-total quick table calculations, or `0.00%` for author-selected percentage fields.
@@ -26,6 +28,9 @@ Open the extension zone's menu ▸ **Configure…** while editing the dashboard.
 - Views with a custom sort (manual or by a measure) are exported in ascending order instead.
 - Grand totals of distinct counts can differ (see above).
 - Text alignment set in the worksheet's formatting is not available through the API.
+- Measure Names aliases are not sent by the API: members are headed with the field name.
+- Custom date formats are not available: labels such as `Jan-26` are written as `January 2026`.
+- A sheet with a single measure keeps its header (Tableau leaves it blank).
 
 See [ISSUES.md](ISSUES.md) for the full list of open issues, accepted limitations and fixes.
 
